@@ -1,0 +1,117 @@
+name: Build ZWRT Firmware (ZTE G7615 v1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Target Profile（G7615 初代=zte_g7615；其它如 zte_g7615av5 / zte_g7615v2 / zte_f7615mv3 / zte_f7615mv30 / zte_f7615uv3b / zte_g7715v5 / star_sg350h / zte_zxslc-sr1010）"
+        required: true
+        default: zte_g7615
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-zwrt-${{ inputs.device }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.device }} (ImmortalWrt / Linux 7.3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DEVICE: ${{ inputs.device }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /opt/google/chrome /opt/microsoft/msedge /opt/microsoft/powershell \
+            "$AGENT_TOOLSDIRECTORY"
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Checkout ZWRT (next branch)
+        uses: actions/checkout@v4
+        with:
+          ref: next
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          PKGS="build-essential clang flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev libelf-dev zlib1g-dev liblzma-dev \
+            python3 python3-setuptools python3-ply python3-docutils python3-pyelftools \
+            rsync swig unzip file wget curl ca-certificates \
+            zstd xz-utils bzip2 patch cpio \
+            device-tree-compiler ccache squashfs-tools upx-ucl subversion \
+            gcc-multilib g++-multilib libc6-dev-i386 lib32gcc-s1 \
+            cmake ninja-build pkgconf xxd lz4 libgnutls28-dev"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PKGS || {
+            for p in $PKGS; do
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" \
+                || echo "::warning::package $p not available on this runner, skipped"
+            done
+          }
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config for ${{ inputs.device }}
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
+          EOF
+          make defconfig
+          echo "----- selected target lines -----"
+          grep -E "^CONFIG_TARGET_zte|^CONFIG_TARGET_ROOTFS" .config || true
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::Profile ${DEVICE} was not selected - check the device name"; exit 1; }
+          cp .config "config-${DEVICE}.txt"
+
+      - name: Download source tarballs
+        run: |
+          make download -j"$(nproc)" V=s || echo "::warning::some downloads failed; make will fetch them during build"
+
+      - name: Build firmware
+        run: |
+          make -j"$(nproc)" V=s > build.log 2>&1 || {
+            echo "::error::Build failed, last 150 lines of build.log:"
+            tail -n 150 build.log
+            exit 1
+          }
+
+      - name: Show firmware outputs
+        run: |
+          ls -lh bin/targets/zte/zx279133/ || true
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ inputs.device }}-${{ github.run_number }}
+          path: |
+            bin/targets/zte/zx279133/
+            config-${{ inputs.device }}.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.device }}-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
