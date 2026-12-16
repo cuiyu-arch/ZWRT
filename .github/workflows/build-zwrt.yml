@@ -36,9 +36,10 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Checkout ZWRT (next branch)
+      - name: Checkout ZWRT (upstream next branch)
         uses: actions/checkout@v4
         with:
+          repository: fxfall/ZWRT
           ref: next
           fetch-depth: 1
 
