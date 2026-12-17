@@ -43,6 +43,21 @@ jobs:
           ref: next
           fetch-depth: 1
 
+      - name: Enable ZX279132 XG-PON SerDes unlock (test patch)
+        run: |
+          python3 - <<'PY'
+          p = "target/linux/zte/patches-7.3/738-net-zx279133-gpon-dual-bob-and-omci-crc.patch"
+          s = open(p, encoding="utf-8").read()
+          old = (" \tif (!pon->is_zx279132 || zx279133_pon_mode_is_epon(mode))\n"
+                 " \t\tzx279133_pon_serdes_unlock(pon);\n")
+          new = ("-\tif (!pon->is_zx279132 || zx279133_pon_mode_is_epon(mode))\n"
+                 "+\tif (!pon->is_zx279132 || zx279133_pon_mode_is_epon(mode) || mode == ZTE_PON_MODE_XGPON || mode == ZTE_PON_MODE_XGSPON)\n"
+                 " \t\tzx279133_pon_serdes_unlock(pon);\n")
+          assert s.count(old) == 1, "738 unlock hunk anchor not found"
+          open(p, "w", encoding="utf-8", newline="\n").write(s.replace(old, new))
+          print("738 patched: ZX279132 XG-PON/XGS-PON serdes unlock enabled")
+          PY
+
       - name: Install build dependencies
         run: |
           sudo apt-get update -y
