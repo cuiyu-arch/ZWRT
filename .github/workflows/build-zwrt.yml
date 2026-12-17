@@ -74,12 +74,18 @@ jobs:
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
+          # 运行时用 /dev/mem 写寄存器做 A/B 测试：必须显式给 CONFIG_KERNEL_DEVMEM=y。
+          # 否则 make defconfig 会生成 # CONFIG_KERNEL_DEVMEM is not set，
+          # 构建时它会被追加到内核配置末尾，把 target config-7.3 里的 CONFIG_DEVMEM=y 覆盖掉。
+          CONFIG_KERNEL_DEVMEM=y
           EOF
           make defconfig
           echo "----- selected target lines -----"
-          grep -E "^CONFIG_TARGET_zte|^CONFIG_TARGET_ROOTFS" .config || true
+          grep -E "^CONFIG_TARGET_zte|^CONFIG_TARGET_ROOTFS|^CONFIG_KERNEL_DEVMEM" .config || true
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
             || { echo "::error::Profile ${DEVICE} was not selected - check the device name"; exit 1; }
+          grep -q "^CONFIG_KERNEL_DEVMEM=y" .config \
+            || { echo "::error::CONFIG_KERNEL_DEVMEM=y was not kept by make defconfig"; exit 1; }
           cp .config "config-${DEVICE}.txt"
 
       - name: Download source tarballs
@@ -93,6 +99,19 @@ jobs:
             tail -n 150 build.log
             exit 1
           }
+
+      - name: Verify DEVMEM in built kernel config
+        run: |
+          KC="$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -n 1)"
+          echo "kernel config: ${KC:-<not found>}"
+          [ -n "$KC" ] || { echo "::error::kernel .config not found under build_dir"; exit 1; }
+          echo "----- DEVMEM related lines -----"
+          grep -E "^CONFIG_DEVMEM=|^# CONFIG_DEVMEM|^CONFIG_STRICT_DEVMEM=|^# CONFIG_STRICT_DEVMEM" "$KC" || true
+          grep -q "^CONFIG_DEVMEM=y" "$KC" \
+            || { echo "::error::CONFIG_DEVMEM is not enabled in the built kernel - /dev/mem would be unusable"; exit 1; }
+          if grep -q "^CONFIG_STRICT_DEVMEM=y" "$KC"; then
+            echo "::error::CONFIG_STRICT_DEVMEM=y - /dev/mem will refuse the PON/SerDes MMIO range"; exit 1
+          fi
 
       - name: Show firmware outputs
         run: |
