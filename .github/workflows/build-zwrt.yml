@@ -1,5 +1,9 @@
 name: Build ZWRT Firmware (ZTE G7615 v1)
 
+# 正常构建工作流：直接编译上游 fxfall/ZWRT next（已包含 4f722a21514 修复），
+# 不再打 738/742/743 任何本地补丁。把本文件复制到 fork 的
+# .github/workflows/build-zwrt.yml，然后 Actions 手动 Run workflow 即可。
+
 on:
   workflow_dispatch:
     inputs:
@@ -43,179 +47,21 @@ jobs:
           ref: next
           fetch-depth: 1
 
-      - name: Enable ZX279132 XG-PON SerDes unlock (test patch)
+      - name: Verify upstream next contains 4f722a21514 O3 bring-up fix
         run: |
+          git log -1 --format='upstream next: %H %ci %s'
           python3 - <<'PY'
-          p = "target/linux/zte/patches-7.3/738-net-zx279133-gpon-dual-bob-and-omci-crc.patch"
-          s = open(p, encoding="utf-8").read()
-          old = (" \tif (!pon->is_zx279132 || zx279133_pon_mode_is_epon(mode))\n"
-                 " \t\tzx279133_pon_serdes_unlock(pon);\n")
-          new = ("-\tif (!pon->is_zx279132 || zx279133_pon_mode_is_epon(mode))\n"
-                 "+\tif (!pon->is_zx279132 || zx279133_pon_mode_is_epon(mode) || mode == ZTE_PON_MODE_XGPON || mode == ZTE_PON_MODE_XGSPON)\n"
-                 " \t\tzx279133_pon_serdes_unlock(pon);\n")
-          assert s.count(old) == 1, "738 unlock hunk anchor not found"
-          open(p, "w", encoding="utf-8", newline="\n").write(s.replace(old, new))
-          print("738 patched: ZX279132 XG-PON/XGS-PON serdes unlock enabled")
+          from pathlib import Path
+
+          p = Path("target/linux/zte/patches-7.3/738-net-zx279133-gpon-dual-bob-and-omci-crc.patch")
+          s = p.read_text(encoding="utf-8", errors="replace")
+          for marker in ("0x594d4", "0x8f000500", "0x00000aa8"):
+              assert marker in s, f"missing fix marker {marker} in 738 patch (upstream next older than 4f722a21514?)"
+
+          c = Path("package/zte/zte-pon-tools/src/pon_calib_bin.c").read_text(encoding="utf-8", errors="replace")
+          assert "0x7bU, 0x5dU, 0x2cU" in c, "missing GN28L95 rev 0xa1 APD soft-reset marker"
+          print("OK: upstream next contains 4f722a21514 fix markers")
           PY
-
-      - name: Add ZX279132 XG-PON SN-burst re-arm retry patch (739+)
-        run: |
-          cat > target/linux/zte/patches-7.3/742-net-zx279133-xgpon-sn-burst-rearm.patch <<'PATCH'
-          diff --git a/drivers/net/ethernet/zte/zx279133-pon.c b/drivers/net/ethernet/zte/zx279133-pon.c
-          index 11eb941..c0310f2 100644
-          --- a/drivers/net/ethernet/zte/zx279133-pon.c
-          +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-          @@ -1784,6 +1784,56 @@ static void zx279133_pon_poll_xgmac(struct zx279133_pon *pon)
-           		}
-           	}
-           
-          +	/*
-          +	 * ZX279132 XG-PON SN-burst re-arm watchdog (diagnostic):
-          +	 * Hardware autonomous Serial_Number_ONU bursts never complete on
-          +	 * ZX279132 (0x58010 stays 0), so while stuck at O3 without a burst
-          +	 * re-enter O3 and re-arm the SN PLOAM every 3 s, cycling arming
-          +	 * orders, then try with PON_TOP 0x68 BIT(2) (TX burst enable) set.
-          +	 * Stops as soon as sn_burst_tx_cnt increments (or after 12 tries).
-          +	 */
-          +	if (pon->pon_onu_state == 3 && pon->pon_sn[0] &&
-          +	    !pon->sn_burst_tx_cnt && !pon->disabled &&
-          +	    !pon->emergency_stop && pon->tx_enabled &&
-          +	    pon->sn_retry_cnt < 12U &&
-          +	    (!pon->sn_retry_cnt ||
-          +	     time_after_eq(jiffies, pon->sn_retry_jiffies))) {
-          +		u32 attempt = pon->sn_retry_cnt + 1U;
-          +
-          +		pon->sn_retry_cnt = attempt;
-          +		pon->sn_retry_jiffies = jiffies + msecs_to_jiffies(3000);
-          +		if (attempt > 9U &&
-          +		    !(readl(pon->pon_base + 0x68) & BIT(2))) {
-          +			val = readl(pon->pon_base + 0x68);
-          +			writel(val | BIT(2), pon->pon_base + 0x68);
-          +		}
-          +		dev_info(pon->dev,
-          +			 "SG351 PON: SN-burst re-arm attempt %u (state=%#x irq=%#x sn_cnt=%u 68=%#x)\n",
-          +			 attempt, readl(pon->pon_base + 0x59400),
-          +			 readl(pon->pon_base + 0x58010), pon->sn_burst_tx_cnt,
-          +			 readl(pon->pon_base + 0x68));
-          +		switch (attempt % 3U) {
-          +		case 1:
-          +			zx279133_pon_set_state(pon, 1, 0x3ff);
-          +			zx279133_pon_set_state(pon, 3, 0x3ff);
-          +			zx279133_pon_update_sn_mic(pon);
-          +			break;
-          +		case 2:
-          +			zx279133_pon_set_state(pon, 1, 0x3ff);
-          +			zx279133_pon_update_sn_mic(pon);
-          +			zx279133_pon_set_state(pon, 3, 0x3ff);
-          +			break;
-          +		default:
-          +			val = readl(pon->pon_base + 0x58400);
-          +			writel(val & ~BIT(0), pon->pon_base + 0x58400);
-          +			(void)readl(pon->pon_base + 0x58400);
-          +			writel(val | BIT(0), pon->pon_base + 0x58400);
-          +			zx279133_pon_set_state(pon, 3, 0x3ff);
-          +			zx279133_pon_update_sn_mic(pon);
-          +			break;
-          +		}
-          +	}
-          +
-           	while (budget-- > 0) {
-           		u8 msg[48];
-           		u16 msg_onu_id;
-          @@ -3015,6 +3065,8 @@ static int zx279133_pon_hw_init(struct zx279133_pon *pon, u8 mode, bool force)
-           		pon->pon_ploam_tx_cnt = 0;
-           		pon->pon_last_ploam_id = 0;
-           		pon->sn_burst_tx_cnt = 0;
-          +		pon->sn_retry_cnt = 0;
-          +		pon->sn_retry_jiffies = 0;
-           		pon->key_ctrl_rx_cnt = 0;
-           		pon->key_report_tx_cnt = 0;
-           		if (mode != ZTE_PON_MODE_XGPON &&
-          diff --git a/drivers/net/ethernet/zte/zx279133-pon.h b/drivers/net/ethernet/zte/zx279133-pon.h
-          index 34974f8..c791315 100644
-          --- a/drivers/net/ethernet/zte/zx279133-pon.h
-          +++ b/drivers/net/ethernet/zte/zx279133-pon.h
-          @@ -162,6 +162,8 @@ struct zx279133_pon {
-           	u8 pon_last_ploam_id;
-           	bool sn_burst_armed;
-           	u32 sn_burst_tx_cnt;
-          +	u32 sn_retry_cnt;
-          +	unsigned long sn_retry_jiffies;
-           	u8 pon_tag[8];
-           	u8 custom_msk[16];
-           	bool has_custom_msk;
-          PATCH
-
-      - name: Add ZX279132 XG-PON cold-boot MAC-route fix + diag (743+)
-        run: |
-          cat > target/linux/zte/patches-7.3/743-net-zx279133-xgpon-coldboot-route-fix.patch <<'PATCH'
-          diff --git a/drivers/net/ethernet/zte/zx279133-pon.c b/drivers/net/ethernet/zte/zx279133-pon.c
-          index c0310f2..8094745 100644
-          --- a/drivers/net/ethernet/zte/zx279133-pon.c
-          +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-          @@ -3104,9 +3104,17 @@ static int zx279133_pon_hw_init(struct zx279133_pon *pon, u8 mode, bool force)
-           		       pon->pon_base + 0x18);
-           		(void)readl(pon->pon_base + 0x18);
-           		msleep(200);
-          -	} else if (!pon->is_zx279132 && !keep_profile) {
-          +	} else if (!keep_profile) {
-           		bool serdes_live = !!(readl(pon->pon_serdes_base + 0xd0) & BIT(0));
-           
-          +		/*
-          +		 * ZX279132 cold boot previously skipped this MAC-mode switch,
-          +		 * so zx279132_pon_serdes_hw_init() latched pon_route (+0x80)
-          +		 * and the XGMAC enable (+0x58000 |= 0x1f) while PON_TOP +0x18
-          +		 * still pointed at the boot loader's MAC mode; both read back
-          +		 * 0 on the device. Select the target MAC mode first for both
-          +		 * SoCs (isolate() is already a no-op on ZX279132).
-          +		 */
-           		if (serdes_live)
-           			zx279133_pon_serdes_isolate(pon);
-           		val = readl(pon->pon_base + 0x18);
-          @@ -3128,13 +3136,23 @@ static int zx279133_pon_hw_init(struct zx279133_pon *pon, u8 mode, bool force)
-           	if (mode == ZTE_PON_MODE_XGPON || mode == ZTE_PON_MODE_XGSPON) {
-           		u16 sn_alloc = (mode == ZTE_PON_MODE_XGSPON) ? 0x3fe : 0x3ff;
-           
-          +		/*
-          +		 * Route PON_TOP to XGMAC before touching the XGMAC block:
-          +		 * on ZX279132 cold boot +0x18 still held the boot MAC mode
-          +		 * here, so the +0x58000 enable write was lost and 0x17058000
-          +		 * read back 0 forever. Re-latch pon_route after the switch.
-          +		 */
-          +		val = readl(pon->pon_base + 0x18);
-          +		writel((val & ~0x10fU) | (mac_mode & 0xf), pon->pon_base + 0x18);
-          +		(void)readl(pon->pon_base + 0x18);
-          +		if (pon->is_zx279132)
-          +			writel(1U, pon->pon_base + 0x80);
-          +
-           		val = readl(pon->pon_base + 0x58000);
-           		writel(val | 0x1f, pon->pon_base + 0x58000);
-          +		(void)readl(pon->pon_base + 0x58000);
-           		udelay(200);
-           
-          -		val = readl(pon->pon_base + 0x18);
-          -		writel((val & ~0x10fU) | (mac_mode & 0xf), pon->pon_base + 0x18);
-          -
-           		writel((mode == ZTE_PON_MODE_XGPON) ? 0x20 : 0x05,
-           		       pon->pon_base + 0x5a238);
-           		writel((mode == ZTE_PON_MODE_XGPON) ? 0x2a86 : 0xaa18,
-          @@ -3347,6 +3365,15 @@ static int zx279133_pon_hw_init(struct zx279133_pon *pon, u8 mode, bool force)
-           		 mode, mac_mode, pon->irq, pon->serdes_sequence,
-           		 readl(pon->pon_serdes_base + 0xd0),
-           		 readl(pon->pon_serdes_base + 0xe4));
-          +	if (mode == ZTE_PON_MODE_XGPON || mode == ZTE_PON_MODE_XGSPON)
-          +		dev_info(pon->dev,
-          +			 "ZTE PON XGMAC diag: 18=%#x 80=%#x 58000=%#x 240000=%#x 58010=%#x 68=%#x\n",
-          +			 readl(pon->pon_base + 0x18),
-          +			 readl(pon->pon_base + 0x80),
-          +			 readl(pon->pon_base + 0x58000),
-          +			 readl(pon->pon_base + 0x240000),
-          +			 readl(pon->pon_base + 0x58010),
-          +			 readl(pon->pon_base + 0x68));
-           	zx279133_pon_apply_irq_mask(pon);
-           	zx279133_pon_bump_state_seq(pon);
-           	if (!pon->disabled && !pon->stopping && pon->wq &&
-          PATCH
 
       - name: Install build dependencies
         run: |
@@ -248,9 +94,7 @@ jobs:
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
-          # 运行时用 /dev/mem 写寄存器做 A/B 测试：必须显式给 CONFIG_KERNEL_DEVMEM=y。
-          # 否则 make defconfig 会生成 # CONFIG_KERNEL_DEVMEM is not set，
-          # 构建时它会被追加到内核配置末尾，把 target config-7.3 里的 CONFIG_DEVMEM=y 覆盖掉。
+          # 仅为便于按作者清单用 devmem 核对寄存器；不影响 PON 驱动行为。
           CONFIG_KERNEL_DEVMEM=y
           EOF
           make defconfig
@@ -258,8 +102,6 @@ jobs:
           grep -E "^CONFIG_TARGET_zte|^CONFIG_TARGET_ROOTFS|^CONFIG_KERNEL_DEVMEM" .config || true
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
             || { echo "::error::Profile ${DEVICE} was not selected - check the device name"; exit 1; }
-          grep -q "^CONFIG_KERNEL_DEVMEM=y" .config \
-            || { echo "::error::CONFIG_KERNEL_DEVMEM=y was not kept by make defconfig"; exit 1; }
           cp .config "config-${DEVICE}.txt"
 
       - name: Download source tarballs
@@ -274,17 +116,13 @@ jobs:
             exit 1
           }
 
-      - name: Verify DEVMEM in built kernel config
+      - name: Show built kernel config (DEVMEM, informational)
         run: |
           KC="$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -n 1)"
           echo "kernel config: ${KC:-<not found>}"
-          [ -n "$KC" ] || { echo "::error::kernel .config not found under build_dir"; exit 1; }
-          echo "----- DEVMEM related lines -----"
-          grep -E "^CONFIG_DEVMEM=|^# CONFIG_DEVMEM|^CONFIG_STRICT_DEVMEM=|^# CONFIG_STRICT_DEVMEM" "$KC" || true
-          grep -q "^CONFIG_DEVMEM=y" "$KC" \
-            || { echo "::error::CONFIG_DEVMEM is not enabled in the built kernel - /dev/mem would be unusable"; exit 1; }
-          if grep -q "^CONFIG_STRICT_DEVMEM=y" "$KC"; then
-            echo "::error::CONFIG_STRICT_DEVMEM=y - /dev/mem will refuse the PON/SerDes MMIO range"; exit 1
+          if [ -n "$KC" ]; then
+            grep -E "^CONFIG_DEVMEM=|^# CONFIG_DEVMEM|^CONFIG_STRICT_DEVMEM=|^# CONFIG_STRICT_DEVMEM" "$KC" || true
+            grep -q "^CONFIG_DEVMEM=y" "$KC" || echo "::warning::CONFIG_DEVMEM is not enabled in the built kernel (/dev/mem unavailable, debugfs still works)"
           fi
 
       - name: Show firmware outputs
