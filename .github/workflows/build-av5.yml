@@ -1,32 +1,31 @@
-name: Build ZWRT Firmware (ZTE G7615 v1)
+name: Build ZWRT Firmware (ZTE G7615AV5 1G-EPON)
 
-# 正常构建工作流：直接编译上游 fxfall/ZWRT next（已包含 4f722a21514 修复），
-# 不再打 738/742/743 任何本地补丁。把本文件复制到 fork 的
-# .github/workflows/build-zwrt.yml，然后 Actions 手动 Run workflow 即可。
+# 独立 G7615AV5 构建项目：
+#  - checkout 上游 fxfall/ZWRT next（已含 4f722a21514 XG-PON O3 修复）；
+#  - 若上游尚未合入 PR #366，构建时自动下载并 git apply PR #366
+#    （双 BoB 的 zte,aux-bob-epon + 可选 gpon-los-mux-gpios 支持）；
+#  - 给 zx279133-zte-g7615av5.dts 的 &pon_port 补 zte,aux-bob-epon 开关；
+#  - 设备固定 zte_g7615av5，手动 workflow_dispatch 触发。
+# 说明：#366 只做了控制面/校准/GPIO 实机验证，真实 1G-EPON OLT 的 MPCP/OAM/O5
+#       由本机测试首次验证。
 
 on:
   workflow_dispatch:
-    inputs:
-      device:
-        description: "Target Profile（G7615 初代=zte_g7615；其它如 zte_g7615av5 / zte_g7615v2 / zte_f7615mv3 / zte_f7615mv30 / zte_f7615uv3b / zte_g7715v5 / star_sg350h / zte_zxslc-sr1010）"
-        required: true
-        default: zte_g7615
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-zwrt-${{ inputs.device }}-${{ github.ref }}
+  group: build-zwrt-g7615av5-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build ${{ inputs.device }} (ImmortalWrt / Linux 7.3)
+    name: Build zte_g7615av5 (ImmortalWrt / Linux 7.3)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      DEVICE: ${{ inputs.device }}
+      DEVICE: zte_g7615av5
 
     steps:
       - name: Free disk space
@@ -96,7 +95,7 @@ jobs:
           assert "zte_mode_uses_aux_bob" in u and "aux_bob_epon" in d, "PR #366 driver/tools changes missing"
           print("OK: PR #366 + G7615AV5 zte,aux-bob-epon are in place")
           PY
-          grep -n -B2 -A2 "zte,aux-bob-epon" target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-g7615av5.dts
+          grep -n -B3 -A2 "zte,aux-bob-epon" target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-g7615av5.dts
 
       - name: Install build dependencies
         run: |
@@ -121,7 +120,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate .config for ${{ inputs.device }}
+      - name: Generate .config for ${{ env.DEVICE }}
         run: |
           cat > .config <<EOF
           CONFIG_TARGET_zte=y
@@ -129,7 +128,7 @@ jobs:
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
-          # 仅为便于按作者清单用 devmem 核对寄存器；不影响 PON 驱动行为。
+          # 便于按作者清单用 devmem 核对 PON/SerDes 寄存器；不影响驱动行为。
           CONFIG_KERNEL_DEVMEM=y
           EOF
           make defconfig
@@ -163,14 +162,16 @@ jobs:
       - name: Show firmware outputs
         run: |
           ls -lh bin/targets/zte/zx279133/ || true
+          ls bin/targets/zte/zx279133/ | grep -q "g7615av5" \
+            || { echo "::error::No G7615AV5 image found in bin/targets/zte/zx279133/"; exit 1; }
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-${{ inputs.device }}-${{ github.run_number }}
+          name: zwrt-${{ env.DEVICE }}-${{ github.run_number }}
           path: |
             bin/targets/zte/zx279133/
-            config-${{ inputs.device }}.txt
+            config-${{ env.DEVICE }}.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -178,7 +179,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ inputs.device }}-${{ github.run_number }}
+          name: build-log-${{ env.DEVICE }}-${{ github.run_number }}
           path: build.log
           if-no-files-found: ignore
           retention-days: 7
